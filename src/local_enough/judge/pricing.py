@@ -41,6 +41,6 @@ def reserve_estimate(
     return reservation_usd(messages, max_tokens, reasoning_allowance, price)
 
 
-def settle_cost(result: ChatResult, price: dict[str, Any]) -> tuple[float, str]:
+def settle_cost(result: ChatResult, price: dict[str, Any], *, estimate: float | None = None) -> tuple[float, str]:
     """Actual cost (see ``bench.ledger.settled_cost``)."""
-    return settled_cost(result, price)
+    return settled_cost(result, price, estimate=estimate)

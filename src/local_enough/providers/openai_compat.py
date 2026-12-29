@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -132,6 +133,53 @@ def endpoint_for(
     raise TypeError(f"endpoint_for: unsupported model config type {type(model_cfg)!r}")
 
 
+def _tokens(value: object) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("invalid token count")
+    return value
+
+
+def _parse_completion(response: httpx.Response, endpoint: Endpoint, latency_s: float, retries: int) -> ChatResult:
+    data = response.json()
+    if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
+        raise ValueError("missing choices")
+    choice = data["choices"][0]
+    content = choice["message"]["content"]
+    if not isinstance(content, str):
+        raise ValueError("expected text content")
+    content.encode("utf-8")
+    usage = data.get("usage") or {}
+    if not isinstance(usage, dict):
+        raise ValueError("invalid usage")
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    completion_details = usage.get("completion_tokens_details") or {}
+    if not isinstance(prompt_details, dict) or not isinstance(completion_details, dict):
+        raise ValueError("invalid usage details")
+    cost = usage.get("cost")
+    amount = float(cost) if cost is not None else None
+    if isinstance(cost, bool) or (amount is not None and (not math.isfinite(amount) or amount < 0)):
+        raise ValueError("invalid cost")
+    return ChatResult(
+        text=content,
+        model=endpoint.display_model,
+        prompt_tokens=_tokens(usage.get("prompt_tokens")),
+        completion_tokens=_tokens(usage.get("completion_tokens")),
+        reasoning_tokens=_tokens(completion_details.get("reasoning_tokens")),
+        cached_tokens=_tokens(prompt_details.get("cached_tokens")),
+        cost_usd=amount,
+        provider=data.get("provider") if isinstance(data.get("provider"), str) else None,
+        finish_reason=choice.get("finish_reason"),
+        latency_s=latency_s,
+        retries=retries,
+        temperature_sent=True,
+        error=None,
+        status=response.status_code,
+        generation_id=data.get("id") if isinstance(data.get("id"), str) else None,
+    )
+
+
 class ChatClient:
     """Async chat-completions client with bounded retries. Never logs request or response bodies."""
 
@@ -143,7 +191,7 @@ class ChatClient:
         max_retries: int = 3,
         backoff_base_s: float = 0.5,
     ) -> None:
-        self._client = client or httpx.AsyncClient()
+        self._client = client or httpx.AsyncClient(trust_env=False)
         self._owns_client = client is None
         self._sleep_fn = sleep_fn
         self._max_retries = max_retries
@@ -171,6 +219,8 @@ class ChatClient:
             if endpoint.provider_routing:
                 body["provider"] = endpoint.provider_routing
         if endpoint.extra_body:
+            if endpoint.extra_body.keys() & {"model", "messages", "max_tokens", "max_completion_tokens", "stream", "n"}:
+                raise ValueError("extra_body cannot override the model, messages, output limits or streaming mode")
             body.update(endpoint.extra_body)
         return body
 
@@ -204,10 +254,13 @@ class ChatClient:
                 response = await self._client.post(url, json=body, headers=headers, timeout=endpoint.timeout_s)
                 status = response.status_code
                 error = None
-            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            except httpx.TransportError as exc:
                 response = None
                 status = None
                 error = type(exc).__name__
+
+                if not isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+                    break
 
             retryable = status is None or status in RETRYABLE_STATUS
             if not retryable or retries >= self._max_retries:
@@ -218,68 +271,30 @@ class ChatClient:
 
         latency_s = time.monotonic() - t0
 
-        if response is None:
-            return ChatResult(
-                text="",
-                model=endpoint.display_model,
-                prompt_tokens=0,
-                completion_tokens=0,
-                reasoning_tokens=0,
-                cached_tokens=0,
-                cost_usd=None,
-                provider=None,
-                finish_reason=None,
-                latency_s=latency_s,
-                retries=retries,
-                temperature_sent=True,
-                error=error or "connection_error",
-                status=None,
-            )
-        if response.status_code >= 400:
-            return ChatResult(
-                text="",
-                model=endpoint.display_model,
-                prompt_tokens=0,
-                completion_tokens=0,
-                reasoning_tokens=0,
-                cached_tokens=0,
-                cost_usd=None,
-                provider=None,
-                finish_reason=None,
-                latency_s=latency_s,
-                retries=retries,
-                temperature_sent=True,
-                error=f"http_{response.status_code}",
-                status=response.status_code,
-            )
-
-        data = response.json()
-        choices = data.get("choices") or [{}]
-        choice = choices[0] if choices else {}
-        message = choice.get("message") or {}
-        usage = data.get("usage") or {}
-        prompt_details = usage.get("prompt_tokens_details") or {}
-        completion_details = usage.get("completion_tokens_details") or {}
-        raw_provider = data.get("provider")
-        cost = usage.get("cost")
-        raw_id = data.get("id")
+        if response is not None:
+            if response.is_success:
+                try:
+                    return _parse_completion(response, endpoint, latency_s, retries)
+                except (ValueError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
+                    error = "invalid_response"
+            else:
+                error = f"http_{response.status_code}"
 
         return ChatResult(
-            text=str(message.get("content") or ""),
+            text="",
             model=endpoint.display_model,
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            completion_tokens=int(usage.get("completion_tokens") or 0),
-            reasoning_tokens=int(completion_details.get("reasoning_tokens") or 0),
-            cached_tokens=int(prompt_details.get("cached_tokens") or 0),
-            cost_usd=float(cost) if cost is not None else None,
-            provider=raw_provider if isinstance(raw_provider, str) else None,
-            finish_reason=choice.get("finish_reason"),
+            prompt_tokens=0,
+            completion_tokens=0,
+            reasoning_tokens=0,
+            cached_tokens=0,
+            cost_usd=None,
+            provider=None,
+            finish_reason=None,
             latency_s=latency_s,
             retries=retries,
             temperature_sent=True,
-            error=None,
-            status=response.status_code,
-            generation_id=raw_id if isinstance(raw_id, str) else None,
+            error=error or "connection_error",
+            status=status,
         )
 
     async def fetch_generation_provider(self, endpoint: Endpoint, generation_id: str) -> str | None:
@@ -294,7 +309,7 @@ class ChatClient:
                     record = payload.get("data", payload) if isinstance(payload, dict) else {}
                     provider = record.get("provider_name") if isinstance(record, dict) else None
                     return provider if isinstance(provider, str) else None
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError, RecursionError):
                 pass
             if attempt == 0:
                 await self._sleep_fn(0.5)

@@ -24,6 +24,9 @@ def user_input(spec: TaskSpec, item: Item) -> str:
 
 def item_from_input(spec: TaskSpec, raw: str) -> Item:
     obj = json.loads(raw)
+    if not isinstance(obj, dict) or not all(isinstance(obj.get(side), dict) for side in ("left", "right")):
+        raise ValueError("expected left and right objects")
+    json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return {"id": "router", "left": obj["left"], "right": obj["right"]}
 
 

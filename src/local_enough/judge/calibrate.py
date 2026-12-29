@@ -78,7 +78,7 @@ async def _judge_one(
     meta = {"model_id": endpoint.model_id, "command": command, "task": "summarisation", "item_id": item["id"]}
     async with ledger.reserve(estimate, meta) as reservation:
         result = await client.complete(endpoint, messages, max_tokens)
-        actual, source = pricing.settle_cost(result, price)
+        actual, source = pricing.settle_cost(result, price, estimate=estimate)
         reservation.settle(actual, source, usage_meta(result))
 
     n_facts = len(item["required_facts"])

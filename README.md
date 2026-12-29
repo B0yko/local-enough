@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>Measured answers to "can we run this back-office AI task on our own hardware, and what does it cost?"</b>
+  <b>Can a local model meet the quality bar for this task? What would it cost per 1,000 requests?</b>
 </p>
 
 <p align="center">
@@ -41,6 +41,12 @@ Local failed the quality bar on most tasks: on the calib split a local candidate
 | **Energy** | 6 W idle, 139 W incremental, from Apple's published figures (an upper bound) |
 | **Spend** | $5.77 in paid API calls for the whole reference run (benchmark, judge calibration and scoring) |
 | **Reproduce** | every table offline from the committed run; CI fails if the README drifts from it |
+
+# local-enough
+
+Benchmark local and cloud models on the same inputs, then serve the cheapest qualifying model
+through an OpenAI-compatible router. Inspect the bundled run offline with
+`local-enough route --run reference --print-plan`. This reads recorded results, not live model responses.
 
 ## The evidence
 
@@ -169,7 +175,7 @@ flowchart LR
    scored as wrong and counted in `invalid_output_rate`; there are no repair retries. Cloud calls run with bounded
    concurrency and up to 3 retries on 429/5xx/timeouts. Local `launch: mlx` models are started and stopped by the CLI
    (`python -m mlx_lm.server` on 127.0.0.1, offline, pinned snapshot). Every paid call goes through one cost ledger
-   that reserves an upper bound before sending and refuses calls that would pass the budget cap.
+   that reserves an estimate before sending and refuses calls that would put estimated spend over budget.
 2. **Measure.** Pass A gives quality and per-item latency (local at concurrency 1), Pass B throughput at
    concurrency 4, Pass C a 20-minute soak for the throttle factor; peak memory comes from `footprint`, power from
    battery telemetry where it exists. A load sampler marks any measurement window with other work on the machine.
@@ -595,6 +601,10 @@ for the TF-IDF baseline.
 | response headers | `x-local-enough-model`, `x-local-enough-escalated`, `x-local-enough-gate` |
 | `data_must_stay_local` | never reaches a cloud endpoint: an exhausted local chain returns HTTP 503 `local_only_unavailable`; a local-only task with no local candidate above the bar returns 503 `local_only_below_bar` unless `allow_below_bar_local: true` |
 
+Send `application/json` (up to 1 MiB) with a non-empty final user message. Malformed input
+returns 400, an oversized body 413 and a missing or wrong media type 415. Latency percentiles
+cover the last 4,096 completed requests per task. Counts cover the life of the process.
+
 There is no authentication ([SECURITY.md](SECURITY.md)); request and response bodies are never logged.
 `--print-plan` prints the plan, `--simulate` replays it over the recorded test predictions, and
 `local-enough route replay --url ... --run ...` sends mixed test items through a running router and compares its
@@ -638,6 +648,11 @@ The judge sets are construction-labelled, not human-labelled.
 | **General leaderboards** | | general capability, not your task, your output format or your cost per month |
 
 ## Limitations
+
+- Local means a configured local endpoint or in-process baseline. The router checks the endpoint class
+  against the plan, but cannot tell who operates a URL. Check the addresses in your config.
+- The budget check uses estimated token counts and snapshot prices. It cannot enforce a provider invoice
+  limit or coordinate reservations across processes. Run one writer per project and set a provider cap.
 
 - Four of the five datasets are template-generated and more regular than real mail, so scores on real data may be
   lower; that is why bring-your-own tasks exist.

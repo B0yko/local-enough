@@ -10,11 +10,14 @@ logged; the module logger records only task, model, status and latency.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections import defaultdict, deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -33,8 +36,8 @@ logger = logging.getLogger("local_enough.route.server")
 
 MODEL_PREFIX = "local-enough/"
 
-# Used only when the run has no price snapshot for a cloud model (e.g. a hand-made plan): a deliberately high
-# per-token price so the reservation over-reserves rather than letting the cap be crossed.
+# Compatibility for callers constructing an app without a price table. A CLI run always
+# supplies the snapshot (possibly empty); never fill in a missing entry in that table.
 _FALLBACK_PRICE = {"prompt": 2e-5, "completion": 2e-5}
 
 
@@ -49,22 +52,51 @@ def _openai_error(message: str, error_type: str, code: str | None = None) -> dic
     return {"error": error}
 
 
-def _last_user_message(messages: list[dict[str, Any]]) -> str:
-    for message in reversed(messages):
-        if message.get("role") == "user":
-            return str(message.get("content") or "")
-    return ""
+MAX_REQUEST_BYTES = 1_048_576
+LATENCY_WINDOW = 4096
+
+
+async def _read_chat(request: Request) -> dict[str, Any] | JSONResponse:
+    """Bound even chunked requests. Error bodies must not echo the input."""
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        return JSONResponse(_openai_error("expected application/json", "invalid_request_error"), status_code=415)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_REQUEST_BYTES:
+            return JSONResponse(_openai_error("body exceeds 1 MiB", "invalid_request_error"), status_code=413)
+        raw.extend(chunk)
+    try:
+        body = json.loads(raw.decode("utf-8"))
+        if isinstance(body, dict) and isinstance(body.get("model"), str) and body["model"].strip():
+            return body
+    except (ValueError, RecursionError):
+        pass
+    return JSONResponse(
+        _openai_error("expected a JSON object with a model name", "invalid_request_error"), status_code=400
+    )
+
+
+def _last_user_message(messages: object) -> str:
+    if isinstance(messages, list) and all(isinstance(m, dict) and isinstance(m.get("role"), str) for m in messages):
+        for message in reversed(messages):
+            if message["role"] == "user":
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    content.encode("utf-8")
+                    return content
+                break
+    raise ValueError("expected a non-empty user message")
 
 
 @dataclass
 class _TaskStats:
     count: int = 0
     escalations: int = 0
-    latencies_ms: list[float] = field(default_factory=list)
+    latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=LATENCY_WINDOW))
     calls_by_class: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
     def to_dict(self) -> dict[str, Any]:
-        p50, p95 = p50_p95(self.latencies_ms)
+        p50, p95 = p50_p95(list(self.latencies_ms))
         return {
             "count": self.count,
             "escalations": self.escalations,
@@ -139,14 +171,18 @@ async def _attempt_cloud(
     price: dict[str, Any],
 ) -> _Attempt | None:
     """One cloud call, reserved and settled in the ledger; ``None`` if the budget cap would be exceeded."""
-    reserve_usd = reservation_usd(messages, max_tokens, endpoint.reasoning_allowance_tokens, price)
+    try:
+        reserve_usd = reservation_usd(messages, max_tokens, endpoint.reasoning_allowance_tokens, price)
+    except (ValueError, OverflowError):
+        logger.warning("skipping %s: invalid price snapshot or token limit", model_id)
+        return None
     try:
         meta = {"model_id": model_id, "command": "route", "task": task}
         async with ledger.reserve(reserve_usd, meta) as reservation:
             t0 = time.perf_counter()
             result = await client.complete(endpoint, messages, max_tokens, temperature=0.0)
             latency_ms = (time.perf_counter() - t0) * 1000
-            actual, source = settled_cost(result, price)
+            actual, source = settled_cost(result, price, estimate=reserve_usd)
             reservation.settle(actual, source, usage_meta(result))
     except BudgetExceeded:
         return None
@@ -205,28 +241,32 @@ async def _call_chain(
     fallback_parsed: Parsed | None = None
 
     for model_id in tp.chain_model_ids():
-        kind = tp.candidate_kind(model_id) or "cloud"
+        kind = tp.candidate_kind(model_id)
+        if kind not in ("baseline", "local", "cloud") or (tp.local_only and kind == "cloud"):
+            escalated = True
+            continue
 
         if kind == "baseline":
             attempt: _Attempt | None = _attempt_baseline(gate_ctx, spec, user_input)
         else:
             endpoint = endpoints.get(model_id)
-            if endpoint is None:
+            # The serving config can differ from the run used to build the plan.
+            if endpoint is None or endpoint.kind != kind or endpoint.model_id != model_id:
                 escalated = True
                 continue
             if kind == "cloud":
-                price = prices.get(model_id, _FALLBACK_PRICE)
+                price = prices.get(model_id, {})
                 attempt = await _attempt_cloud(
                     model_id, spec.name, endpoint, messages, max_tokens, client, ledger, price
                 )
             else:
                 attempt = await _attempt_local(endpoint, messages, max_tokens, client)
 
-        calls_by_class[kind] += 1
-        if attempt is None:  # budget cap reached: never falls through to a further cloud candidate silently
+        if attempt is None:  # reservation refused; no upstream call was made
             escalated = True
             continue
 
+        calls_by_class[kind] += 1
         total_latency_ms += attempt.latency_ms
         for key in usage:
             usage[key] += attempt.usage[key]
@@ -268,21 +308,29 @@ def create_app(
     endpoints: dict[str, Endpoint],
     gate_ctx: gates_module.GateContext,
     ledger: Ledger,
-    route_cfg: RouteConfig,
+    route_cfg: RouteConfig | None,
     prices: dict[str, dict[str, Any]] | None = None,
 ) -> FastAPI:
     """Build the FastAPI router app. ``endpoints`` covers every local/cloud model in the plan's chains;
     baseline candidates are served in-process from ``gate_ctx``'s own baseline objects. ``prices`` maps cloud
     model ids to their price-snapshot entry and sizes ledger reservations exactly as in ``bench``."""
-    del route_cfg  # timeouts and other policy are already baked into `endpoints` and `plan` by the caller
-    app = FastAPI(title="local-enough router", docs_url=None, redoc_url=None)
-    stats = _RouterStats()
-    price_table = prices or {}
     client = ChatClient()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with client:
+            yield
+
+    app = FastAPI(title="local-enough router", docs_url=None, redoc_url=None, lifespan=lifespan)
+    stats = _RouterStats()
+    stats.spend_usd = ledger.total_spent()
+    price_table = prices if prices is not None else dict.fromkeys(endpoints, _FALLBACK_PRICE)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> JSONResponse:
-        body = await request.json()
+        body = await _read_chat(request)
+        if isinstance(body, JSONResponse):
+            return body
         if body.get("stream"):
             return JSONResponse(
                 status_code=400,
@@ -299,6 +347,9 @@ def create_app(
                 content=_openai_error(f"unknown task {task_name!r}", "invalid_request_error", "unknown_task"),
             )
 
+        if task_name in plan.local_only_tasks or (route_cfg is not None and route_cfg.is_local_only(task_name)):
+            tp = replace(tp, local_only=True)
+
         if tp.status == STATUS_UNSERVABLE:
             logger.info("task=%s model=- status=503 latency_ms=0", task_name)
             return JSONResponse(
@@ -310,9 +361,15 @@ def create_app(
                 ),
             )
 
-        raw_input = _last_user_message(list(body.get("messages") or []))
         module = registry.get_kind(spec.kind)
-        item = module.item_from_input(spec, raw_input)
+        try:
+            raw_input = _last_user_message(body.get("messages"))
+            item = module.item_from_input(spec, raw_input)
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return JSONResponse(
+                _openai_error("invalid user message for this task", "invalid_request_error", "invalid_messages"),
+                status_code=400,
+            )
 
         outcome = await _call_chain(
             tp=tp,

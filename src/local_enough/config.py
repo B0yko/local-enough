@@ -21,7 +21,7 @@ CloudRole = Literal["frontier", "small-closed", "open-large", "open-same-family"
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class MlxLaunch(_Strict):
@@ -149,6 +149,8 @@ class Config(_Strict):
 
     @model_validator(mode="after")
     def _unique_ids(self) -> Config:
+        if any(cap < 1 for cap in self.max_tokens.values()):
+            raise ValueError("max_tokens overrides must be positive")
         ids = [m.id for m in self.models]
         dupes = sorted({i for i in ids if ids.count(i) > 1})
         if dupes:

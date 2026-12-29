@@ -154,7 +154,7 @@ def route(
         Path | None, typer.Option("--route", help="route.yaml (default: ./route.yaml if present).")
     ] = None,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port")] = 8000,
+    port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 8000,
     print_plan_flag: Annotated[bool, typer.Option("--print-plan", help="Print the plan and exit.")] = False,
     simulate_flag: Annotated[
         bool, typer.Option("--simulate", help="Replay recorded test predictions and print the mixed table.")
@@ -191,7 +191,10 @@ def route(
     except Exception as exc:
         raise _fail(exc) from exc
 
-    asyncio.run(_serve(run_dir, specs, route_cfg, plan, cfg, host, port))
+    try:
+        asyncio.run(_serve(run_dir, specs, route_cfg, plan, cfg, host, port))
+    except (OSError, ValueError) as exc:
+        raise _fail(exc) from exc
 
 
 @app.command("replay")

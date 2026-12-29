@@ -39,6 +39,8 @@ local-enough = "local_enough.cli:app"
 
 [project.urls]
 Homepage = "https://github.com/B0yko/local-enough"
+Repository = "https://github.com/B0yko/local-enough"
+Changelog = "https://github.com/B0yko/local-enough/blob/main/CHANGELOG.md"
 Issues = "https://github.com/B0yko/local-enough/issues"
 
 [dependency-groups]
@@ -60,7 +62,7 @@ build-backend = "hatchling.build"
 packages = ["src/local_enough"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "scripts", "docs", "examples", "README.md", "LICENSE", "NOTICE", "DATASETS.md", "CHANGELOG.md"]
+include = ["src", "tests", "scripts", "docs", "examples", "README.md", "LICENSE", "NOTICE", "DATASETS.md", "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md"]
 
 [tool.ruff]
 line-length = 120

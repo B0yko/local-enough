@@ -17,6 +17,8 @@ def home() -> Path:
 
 
 def ledger_path(project: str) -> Path:
+    if not project.strip() or project in {".", ".."} or any(c in project for c in "/\\\0"):
+        raise ValueError("ledger project must be a single filename component")
     return home() / "ledgers" / f"{project}.jsonl"
 
 

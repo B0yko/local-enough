@@ -14,6 +14,23 @@ cloud budget or load your local models.
 - If you need auth, rate limiting or multi-tenancy today, put a gateway with those features in front of
   `local-enough route`; it speaks plain OpenAI-compatible HTTP, so any such gateway can proxy it.
 
+## Local-only routing and spending
+
+The router skips endpoints whose class or model ID differs from the benchmark plan. A local-only
+constraint in either the plan or the serving configuration blocks cloud attempts. You still control
+the URL: a server marked local can forward data elsewhere. The default chat client ignores environment
+proxies and does not follow redirects.
+
+The CLI router skips cloud candidates without finite, non-negative prompt and completion
+prices in the run snapshot. Library callers should pass the snapshot explicitly: omitting
+`prices` selects a fixed estimate for hand-built plans. A successful response without cost
+or token counts retains the reservation as its estimate.
+
+The ledger refuses invalid balances and damaged entries. Reconcile a damaged file with provider
+records before restarting; deleting it resets the recorded spend. A malformed successful completion
+uses the reserved estimate. A reservation is local to one process and cannot prevent a provider from
+billing more than estimated.
+
 ## Secrets
 
 API keys are read only from environment variables (`OPENROUTER_API_KEY` by default; see

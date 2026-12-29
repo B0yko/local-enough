@@ -119,7 +119,7 @@ async def run_score(run_dir: str | Path, cfg: Config) -> list[dict[str, Any]]:
             }
             async with ledger.reserve(estimate, meta) as reservation:
                 result = await client.complete(endpoint, messages, max_tokens)
-                actual, source = pricing.settle_cost(result, price)
+                actual, source = pricing.settle_cost(result, price, estimate=estimate)
                 reservation.settle(actual, source, usage_meta(result))
 
         verdict = judge_core.parse_verdict(result.text, n_facts)

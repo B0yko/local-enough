@@ -27,6 +27,32 @@ def _endpoint(**overrides: object) -> Endpoint:
     return Endpoint(**base)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"cost": "-1"},
+        {"cost": "NaN"},
+        {"prompt_tokens": -1},
+        {"completion_tokens": True},
+        {"prompt_tokens_details": "bad"},
+    ],
+)
+async def test_malformed_provider_data_is_a_failed_attempt(usage):
+    payload = {"choices": [{"message": {"content": "private"}}], "usage": usage}
+    with respx.mock() as mock:
+        mock.post("https://example.test/api/v1/chat/completions").respond(200, json=payload)
+        async with ChatClient() as client:
+            result = await client.complete(_endpoint(), [], 10)
+    assert result.error == "invalid_response"
+    assert not result.text
+
+
+async def test_extra_body_cannot_replace_the_reserved_output_cap():
+    async with ChatClient() as client:
+        with pytest.raises(ValueError, match="extra_body"):
+            await client.complete(_endpoint(extra_body={"max_tokens": 500}), [], 10)
+
+
 async def _no_sleep(_seconds: float) -> None:
     return None
 

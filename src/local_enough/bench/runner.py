@@ -518,7 +518,7 @@ class _Runner:
         return reservation_usd(messages, max_tokens, endpoint.reasoning_allowance_tokens, price)
 
     def _settle(self, reservation: Any, result: ChatResult, price: dict[str, float | None]) -> None:
-        actual, source = settled_cost(result, price)
+        actual, source = settled_cost(result, price, estimate=reservation.estimate_usd)
         reservation.settle(actual, source, usage_meta(result))
 
     def _require_ledger(self) -> Ledger:

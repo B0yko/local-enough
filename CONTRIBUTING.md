@@ -17,19 +17,22 @@ and only cloud models, remote OpenAI-compatible endpoints and the non-LLM baseli
 
 ## Tests, lint and types
 
-Run all three before opening a pull request; CI runs the same commands:
+Run the checks below before opening a pull request:
 
 ```
-uv run pytest -q
+HF_HUB_OFFLINE=1 uv run pytest
 uv run ruff check
 uv run ruff format --check
 uv run mypy
+uv run python scripts/check_readme.py
+uv build
 ```
 
 `mypy` runs in strict mode against `src/local_enough`. `ruff format --check` only checks formatting; run
 `uv run ruff format` (without `--check`) to apply it.
 
-Tests never make network calls. HTTP-based providers are tested against `respx`-mocked endpoints
+Tests do not require live endpoints or model weights. For a routing change, include a stale plan and
+assert which upstream calls were **not** made. HTTP-based providers are tested against `respx`-mocked endpoints
 (see `tests/fakes.py`); MLX and hub downloads are tested against fakes and fixtures, not real models. A test
 suite that reaches the network, or that imports `mlx`/`mlx_lm` at collection time, breaks CI on Linux, which has
 neither Apple Silicon nor MLX.

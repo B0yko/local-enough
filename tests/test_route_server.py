@@ -301,6 +301,158 @@ async def test_official_openai_client_round_trips_against_the_router(tmp_path):
     assert response.model == "tfidf"
 
 
+@pytest.mark.parametrize(
+    ("candidate", "endpoint", "local_only"),
+    [
+        ("cloud", "cloud", True),
+        ("local", "cloud", True),
+        ("local", "cloud", False),
+        ("cloud", "local", False),
+        ("unknown", "cloud", False),
+    ],
+)
+async def test_stale_plan_cannot_change_endpoint_class(tmp_path, candidate, endpoint, local_only):
+    tp = _task_plan(primary=_ref("a", candidate), local_only=local_only)
+    app = create_app(
+        _plan(tp),
+        {"classification": _spec()},
+        {"a": _endpoint("a", CLOUD_A, endpoint)},
+        _gate_ctx(),
+        _ledger(tmp_path),
+        None,
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        resp = await _post(app, {"model": "classification", "messages": [{"role": "user", "content": "apple"}]})
+    assert resp.status_code == 503
+    assert not mock.calls
+
+
+async def test_live_constraints_can_only_tighten_the_plan(tmp_path):
+    from local_enough.config import RouteConfig
+
+    constraint = RouteConfig(
+        workload_mix={"classification": 1},
+        reference_monthly_volume=10,
+        constraints={"data_must_stay_local": ["classification"]},
+    )
+    tp = _task_plan(primary=_ref("a", "cloud"))
+    app = create_app(
+        _plan(tp),
+        {"classification": _spec()},
+        {"a": _endpoint("a", CLOUD_A)},
+        _gate_ctx(),
+        _ledger(tmp_path),
+        constraint,
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        resp = await _post(app, {"model": "classification", "messages": [{"role": "user", "content": "apple"}]})
+    assert resp.json()["error"]["code"] == "local_only_unavailable"
+    assert not mock.calls
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        None,
+        {},
+        [None],
+        [1],
+        [],
+        [{"role": "assistant", "content": "x"}],
+        [{"role": "user", "content": ["private"]}],
+        [{"role": "user", "content": "  "}],
+    ],
+)
+async def test_invalid_messages_never_reach_a_provider(tmp_path, messages):
+    tp = _task_plan(primary=_ref("a", "cloud"))
+    app = create_app(
+        _plan(tp), {"classification": _spec()}, {"a": _endpoint("a", CLOUD_A)}, _gate_ctx(), _ledger(tmp_path), None
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        resp = await _post(app, {"model": "classification", "messages": messages})
+    assert resp.status_code == 400
+    assert "private" not in resp.text
+    assert not mock.calls
+
+
+@pytest.mark.parametrize(
+    ("payload", "status"), [(b"{", 400), (b"[]", 400), (b"\xff", 400), (b"[" * 2000, 400), (b" " * 1048577, 413)]
+)
+async def test_rejects_bad_or_oversized_chunked_json(tmp_path, payload, status):
+    async def stream():
+        yield payload[:2]
+        yield payload[2:]
+
+    app = create_app(_plan(_task_plan()), {}, {}, _gate_ctx(), _ledger(tmp_path), None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions", content=stream(), headers={"content-type": "application/json"}
+        )
+        assert response.status_code == status
+        assert response.json()["error"]["type"] == "invalid_request_error"
+        assert (await client.post("/v1/chat/completions", content=b"{}")).status_code == 415
+
+
+@pytest.mark.parametrize(
+    "price",
+    [
+        {},
+        {"prompt": None, "completion": 1.0},
+        {"prompt": 1.0, "completion": -0.5},
+        {"prompt": float("inf"), "completion": 1.0},
+    ],
+)
+async def test_invalid_snapshot_is_not_free_cloud_access(tmp_path, price):
+    tp = _task_plan(primary=_ref("a", "cloud"))
+    app = create_app(
+        _plan(tp),
+        {"classification": _spec()},
+        {"a": _endpoint("a", CLOUD_A)},
+        _gate_ctx(),
+        _ledger(tmp_path),
+        None,
+        prices={"a": price} if price else {},
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        resp = await _post(app, {"model": "classification", "messages": [{"role": "user", "content": "apple"}]})
+    assert resp.status_code == 503
+    assert not mock.calls
+
+
+async def test_success_without_usage_records_reservation(tmp_path):
+    tp = _task_plan(primary=_ref("a", "cloud"), best_quality_model_id="a")
+    ledger = _ledger(tmp_path)
+    app = create_app(
+        _plan(tp),
+        {"classification": _spec()},
+        {"a": _endpoint("a", CLOUD_A)},
+        _gate_ctx(),
+        ledger,
+        None,
+        prices={"a": {"prompt": 0.001, "completion": 0.001}},
+    )
+    with respx.mock() as mock:
+        mock.post(f"{CLOUD_A}/chat/completions").respond(200, json={"choices": [{"message": {"content": "a"}}]})
+        resp = await _post(app, {"model": "classification", "messages": [{"role": "user", "content": "apple"}]})
+    assert resp.status_code == 200
+    assert ledger.total_spent() > 0
+    assert "reservation (missing usage)" in ledger.path.read_text()
+
+
+async def test_invalid_success_charges_estimate_and_falls_back(tmp_path):
+    ledger = _ledger(tmp_path)
+    tp = _task_plan(primary=_ref("a", "cloud"), fallbacks=[_ref("tfidf", "baseline")])
+    app = create_app(
+        _plan(tp), {"classification": _spec()}, {"a": _endpoint("a", CLOUD_A)}, _gate_ctx(tfidf=_tfidf()), ledger, None
+    )
+    with respx.mock() as mock:
+        mock.post(f"{CLOUD_A}/chat/completions").respond(200, text="not JSON")
+        resp = await _post(app, {"model": "classification", "messages": [{"role": "user", "content": "apple"}]})
+    assert resp.status_code == 200 and resp.json()["model"] == "tfidf"
+    assert ledger.total_spent() > 0
+    assert "reservation (invalid response)" in ledger.path.read_text()
+
+
 def _completion_body(content: str) -> dict:
     return {
         "id": "gen-1",

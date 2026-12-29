@@ -9,6 +9,35 @@ import pytest
 from local_enough.bench.ledger import BudgetExceeded, Ledger, estimate_tokens
 
 
+@pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan"), True])
+async def test_bad_amounts_never_change_a_balance(value):
+    with pytest.raises(ValueError):
+        Ledger("proj", value, None)
+    ledger = Ledger("proj", 1.0, None)
+    with pytest.raises(ValueError):
+        async with ledger.reserve(value, {}):
+            pytest.fail("invalid reservation")
+    async with ledger.reserve(0.1, {"actual_usd": -10}) as r:
+        with pytest.raises(ValueError):
+            r.settle(value, "provider")
+        r.settle(0.05, "provider", {"actual_usd": -1})
+    assert Ledger("proj", 1.0, None).total_spent() == 0.05
+
+
+@pytest.mark.parametrize("entry", ["[]", "{}", "{", '{"actual_usd":-1}', '{"actual_usd":NaN}'])
+def test_damaged_ledger_fails_closed(entry):
+    ledger = Ledger("proj", 1.0, None)
+    ledger.path.write_text(entry)
+    with pytest.raises(ValueError, match="invalid cost ledger entry"):
+        Ledger("proj", 1.0, None)
+
+
+@pytest.mark.parametrize("project", ["../outside", "/absolute", "", ".", "..", "a/b"])
+def test_project_must_be_one_filename(project):
+    with pytest.raises(ValueError, match="project"):
+        Ledger(project, 1.0, None)
+
+
 def test_estimate_tokens_sums_per_message() -> None:
     messages = [{"role": "user", "content": "abcdefghi"}, {"role": "system", "content": "abc"}]
     # ceil(9/3)+8=11, ceil(3/3)+8=9 -> 20
